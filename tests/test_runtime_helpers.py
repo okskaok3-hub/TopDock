@@ -28,6 +28,7 @@ class AutoClickerApiTests(unittest.TestCase):
     def test_toggle_requires_area_selection(self):
         messages = []
         clicker = AutoClicker.__new__(AutoClicker)
+        clicker.selection_window = None
         clicker.selection_coords = None
         clicker.clicking = False
         clicker.status_window = None

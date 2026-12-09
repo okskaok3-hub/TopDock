@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Premium auto-hiding TopDock for Linux/X11 VDI workflows."""
 
-from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 import json
@@ -20,16 +19,15 @@ from queue import SimpleQueue, Empty
 from PIL import Image, ImageDraw
 
 from linux_screenshot_service import LinuxScreenshotService
-from linux_window_service import X11WindowService
+from linux_window_service import X11WindowService, desktop_icon
 from platform_utils import IS_LINUX, get_config_dir, get_linux_runtime_warnings, is_in_startup, toggle_startup
 from startup_diagnostics import check_required_modules, print_startup_report
 
 
 class LinuxTopDock:
     TITLE = "TopDock Linux"
-    VERSION = "1.4.0"
-    HEIGHT = 76
-    EDGE_HEIGHT = 4
+    VERSION = "1.4.2"
+    HEIGHT = 95
     EDGE_REVEAL_DELAY = 0.75
     EDGE_REVEAL_OPTIONS = {
         "delayed": f"After {EDGE_REVEAL_DELAY:g} seconds",
@@ -54,26 +52,33 @@ class LinuxTopDock:
 
     def __init__(self, root):
         self.root = root
+        families = set(tkfont.families(root))
+        self.label_family = next((name for name in ("Lato", "Ubuntu", "Liberation Sans")
+                                  if name in families), "DejaVu Sans")
         self.window_service = X11WindowService(self.TITLE)
-        self.width = max(1, min(1240, root.winfo_screenwidth() - 48))
+        self.monitors = self._read_monitors()
         self.ui_settings_path = get_config_dir() / "topdock-ui.json"
         self.ui_settings = self._load_ui_settings()
         self.quick_order = self.ui_settings["quick_order"]
         self.quick_hidden = set(self.ui_settings["quick_hidden"])
         self.show_window_search = self.ui_settings["show_window_search"]
         self.compact_mode = self.ui_settings["compact_mode"]
-        self.x = max(0, min(root.winfo_screenwidth() - self.width,
-            self.ui_settings.get("x", (root.winfo_screenwidth() - self.width) // 2)))
-        self.shown_y = max(0, min(root.winfo_screenheight() - self.HEIGHT,
-            self.ui_settings.get("y", 0)))
-        self.hidden_y = -(self.HEIGHT - self.EDGE_HEIGHT)
+        pointer_x, pointer_y = root.winfo_pointerxy()
+        self.collapsed = False
+        self.monitor = self._monitor_at(self.ui_settings.get("x", pointer_x),
+                                        self.ui_settings.get("y", pointer_y))
+        left, top, width, _ = self.monitor
+        self._place(self.ui_settings.get("x", left + (width - self._dock_width()) // 2),
+                    self.ui_settings.get("y", top))
         self.is_shown = True
         self.pinned = self.ui_settings["pinned"]
         self.edge_reveal_mode = self.ui_settings["edge_reveal_mode"]
         self.edge_entered_at = None
         self.last_inside = time.monotonic()
-        self.animation_id = None
-        self.status_until = 0.0
+        self.status_timer = None
+        self.window_order = []
+        self.strip_signature = None
+        self.active_id = None
         self.hotkey_listener = None
         self.windows = []
         self.screenshot_window = None
@@ -82,7 +87,6 @@ class LinuxTopDock:
         self.ui_queue = SimpleQueue()
         self.card_slots = []
         self.window_icons = {}
-        self.collapsed = False
         self.drag_origin = None
         self.search_query = ""
         self.search_open = False
@@ -120,13 +124,57 @@ class LinuxTopDock:
         self.root.after(100, self._finish_window_setup)
         self.root.after(120, self._track_pointer)
         self.root.after(250, self._refresh_windows)
-        self.root.after(1000, self._update_clock)
         self.root.after(1500, self._reassert_overlay)
         self.root.after(50, self._drain_ui_queue)
 
         warnings = get_linux_runtime_warnings()
         if warnings:
             self._set_status(warnings[0], "warning", duration=8000)
+
+    def _read_monitors(self):
+        from Xlib import display, error
+        from Xlib.ext import xinerama
+        try:
+            connection = display.Display()
+            try:
+                if connection.has_extension("XINERAMA"):
+                    screens = xinerama.query_screens(connection).screens
+                    bounds = [(r.x, r.y, r.width, r.height) for r in screens if r.width and r.height]
+                    if bounds:
+                        return bounds
+            finally:
+                connection.close()
+        except (OSError, error.DisplayError, error.XError):
+            pass
+        return [(0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight())]
+
+    def _monitor_at(self, x, y):
+        def distance(bounds):
+            left, top, width, height = bounds
+            dx = max(left - x, x - (left + width - 1), 0)
+            dy = max(top - y, y - (top + height - 1), 0)
+            return dx * dx + dy * dy
+        return min(self.monitors, key=distance)
+
+    def _dock_width(self):
+        return max(1, min(1530, self.monitor[2] - 48, getattr(self, "content_width", 580)))
+
+    def _clamp_position(self, x, y, width, height):
+        left, top, monitor_width, monitor_height = self.monitor
+        return (max(left, min(x, left + monitor_width - width)),
+                max(top, min(y, top + monitor_height - height)))
+
+    def _place(self, x, y):
+        self.width = self._dock_width()
+        width, height = (60, 60) if self.collapsed else (self.width, self.HEIGHT)
+        self.x, self.shown_y = self._clamp_position(x, y, width, height)
+
+    def _popup_position(self, width, height):
+        y = self.shown_y + self.HEIGHT + 8
+        if y + height > self.monitor[1] + self.monitor[3]:
+            y = self.shown_y - height - 8
+        x, y = self._clamp_position(self.x + self.width - width, y, width, height)
+        return f"+{x}+{y}"
 
     def _configure_window(self):
         self.root.title(self.TITLE)
@@ -139,6 +187,10 @@ class LinuxTopDock:
             pass
         self._set_geometry(self.shown_y)
 
+    def _tick_clock(self):
+        self.clock.configure(text=time.strftime("%a, %I:%M %p").replace(", 0", ", "))
+        self.root.after(1000 * (60 - int(time.strftime("%S"))), self._tick_clock)
+
     def _build_ui(self):
         outer = tk.Frame(
             self.root,
@@ -150,88 +202,78 @@ class LinuxTopDock:
         self.outer = outer
 
         content = tk.Frame(outer, bg=self.COLORS["background"])
-        content.pack(fill="both", expand=True, padx=12, pady=8)
+        content.pack(fill="both", expand=True, padx=13, pady=9)
         content.grid_columnconfigure(2, weight=1)
         content.grid_rowconfigure(0, weight=1)
 
-        brand = tk.Frame(content, bg=self.COLORS["background"], width=164)
+        brand = tk.Frame(content, bg=self.COLORS["background"], width=201)
+        self.brand = brand
         brand.grid(row=0, column=0, sticky="ns")
         brand.pack_propagate(False)
 
         self.brand_icon = self._brand_icon()
-        logo = tk.Label(brand, image=self.brand_icon, bg=self.COLORS["background"], bd=0)
-        logo.pack(side="left", padx=(0, 8))
-        for handle in (brand, logo):
+        self.logo = logo = tk.Label(brand, image=self.brand_icon, bg=self.COLORS["background"],
+                                    bd=0, cursor="hand2", takefocus=True, highlightthickness=1,
+                                    highlightbackground=self.COLORS["background"], highlightcolor=self.COLORS["primary"])
+        logo.pack(side="left", padx=(6, 12))
+        identity = tk.Frame(brand, bg=self.COLORS["background"])
+        identity.pack(side="left", fill="x", expand=True)
+        wordmark = tk.Label(identity, text="T O P D O C K", anchor="w", bd=0,
+                            bg=self.COLORS["background"], fg=self.COLORS["text"],
+                            font=("DejaVu Sans", -12, "bold"))
+        wordmark.pack(fill="x")
+        self.clock = tk.Label(identity, anchor="w", bd=0, bg=self.COLORS["background"],
+                              fg=self.COLORS["muted"], font=("DejaVu Sans", -12))
+        self.clock.pack(fill="x", pady=(4, 0))
+        self._tick_clock()
+        for key in ("<Return>", "<space>"):
+            logo.bind(key, lambda _: self.collapse_dock())
+        for handle in (brand, logo, identity, wordmark, self.clock):
             handle.bind("<ButtonPress-1>", self._drag_start)
             handle.bind("<B1-Motion>", self._drag_move)
             handle.bind("<ButtonRelease-1>", self._drag_end)
 
-        brand_text = tk.Frame(brand, bg=self.COLORS["background"])
-        brand_text.pack(side="left", fill="y")
-        tk.Label(
-            brand_text,
-            text="T O P D O C K",
-            bg=self.COLORS["background"],
-            fg=self.COLORS["text"],
-            font=("Inter", 10, "bold"),
-            anchor="w",
-        ).pack(anchor="w", pady=(8, 0))
-        self.status_label = tk.Label(
-            brand_text,
-            text="Ready",
-            bg=self.COLORS["background"],
-            fg=self.COLORS["muted"],
-            font=("Inter", 8),
-            anchor="w",
-        )
-        self.status_label.pack(anchor="w", pady=(3, 0))
+        self.status_label = tk.Label(outer, bg=self.COLORS["surface"], padx=8,
+                                     font=("Inter", 8, "bold"))
 
         tk.Frame(content, bg=self.COLORS["border"], width=1).grid(row=0, column=1, sticky="ns", pady=8)
 
         center = tk.Frame(content, bg=self.COLORS["background"])
         center.grid(row=0, column=2, sticky="nsew", padx=10)
-        center.grid_columnconfigure(0, weight=1)
+        center.grid_columnconfigure(1, weight=1)
+        center.grid_rowconfigure(0, weight=1)
         self.window_canvas = tk.Canvas(
             center,
             bg=self.COLORS["background"],
-            height=44,
+            height=55,
             width=1,
             highlightthickness=0,
             bd=0,
         )
-        self.window_canvas.grid(row=0, column=0, sticky="ew")
+        self.window_canvas.grid(row=0, column=1, sticky="ew")
         self.window_frame = tk.Frame(self.window_canvas, bg=self.COLORS["background"])
         self.window_canvas_item = self.window_canvas.create_window(
             0, 0, window=self.window_frame, anchor="nw"
         )
-        self.window_scrollbar = tk.Canvas(center, height=12, width=1,
-            bg=self.COLORS["background"], highlightthickness=0, cursor="sb_h_double_arrow", takefocus=True)
-        self.window_scrollbar.grid(row=1, column=0, sticky="ew")
-        self.window_canvas.configure(xscrollcommand=self._draw_slider)
-        self.window_scrollbar.bind("<Configure>", lambda _e: self._draw_slider(*self.window_canvas.xview()))
-        self.window_scrollbar.bind("<Button-1>", self._slider_press)
-        self.window_scrollbar.bind("<B1-Motion>", self._slider_drag)
-        self.window_scrollbar.bind("<Left>", lambda _e: self._scroll_windows(-3))
-        self.window_scrollbar.bind("<Right>", lambda _e: self._scroll_windows(3))
+        self.track = tk.Canvas(center, height=13, width=1, highlightthickness=0, bd=0,
+                               bg=self.COLORS["background"], cursor="sb_h_double_arrow")
+        self.track.grid(row=1, column=1, sticky="ew")
+        self.window_canvas.configure(xscrollcommand=self._draw_track)
+        self.track.bind("<Configure>", lambda _: self._draw_track(*self.window_canvas.xview()))
+        self.track.bind("<Button-1>", self._track_press)
+        self.track.bind("<B1-Motion>", self._track_drag)
         self.window_canvas.bind("<Configure>", self._resize_window_strip)
         self.window_canvas.bind("<Button-4>", lambda _event: self._scroll_windows(-3))
         self.window_canvas.bind("<Button-5>", lambda _event: self._scroll_windows(3))
-        self.window_count_label = tk.Label(
-            center,
-            text="Discovering applications…",
-            bg=self.COLORS["background"],
-            fg=self.COLORS["muted"],
-            font=("Inter", 7),
-        )
-
         tk.Frame(content, bg=self.COLORS["border"], width=1).grid(row=0, column=3, sticky="ns", pady=8)
 
         tools = tk.Frame(content, bg=self.COLORS["background"])
-        tools.grid(row=0, column=4, sticky="n", padx=(8, 0))
+        self.tools_frame = tools
+        tools.grid(row=0, column=4, sticky="ne", padx=(10, 0), pady=(3, 0))
 
-        self.paste_button = self._tool_button(tools, "PASTE", self.paste_clipboard, width=58, style="Paste", icon="paste")
-        self.shot_button = self._tool_button(tools, "SHOT", self.select_screenshot_area, width=50, style="Shot", icon="shot")
-        self.auto_button = self._tool_button(tools, "AUTO", self._show_auto_menu, width=62, icon="auto")
+        self.paste_button = self._tool_button(tools, "PASTE", self.paste_clipboard, width=72, style="Paste", icon="paste")
+        self.shot_button = self._tool_button(tools, "SHOT", self.select_screenshot_area, width=62, style="Shot", icon="shot")
+        self.auto_button = self._tool_button(tools, "AUTO", self._show_auto_menu, width=78, style="Paste", icon="auto")
         self.search_button = self._tool_button(tools, "", self._open_search, icon="search")
         self.pin_button = self._tool_button(tools, "", self.toggle_pin, icon="pin")
         self.settings_button = self._tool_button(tools, "", self.show_settings, icon="settings")
@@ -258,8 +300,8 @@ class LinuxTopDock:
         self.search_input.trace_add("write", lambda *_: self._set_search_query(self.search_input.get()))
         self.search_entry.bind("<Escape>", self._close_search)
         self.search_entry.bind("<Return>", lambda _event: self._activate_visible_index(0))
-        self.circle = tk.Button(self.root, text="⌃", command=self.expand_dock,
-            bg=self.COLORS["primary"], fg="white", activebackground=self.COLORS["primary_dark"],
+        self.circle = tk.Button(self.root, image=self.brand_icon, command=self.expand_dock,
+            bg=self.COLORS["background"], fg="white", activebackground=self.COLORS["surface"],
             activeforeground="white", relief="flat", bd=0, font=("Inter", 24, "bold"), cursor="hand2")
         self.circle.bind("<ButtonPress-1>", self._drag_start, add="+")
         self.circle.bind("<B1-Motion>", self._drag_move, add="+")
@@ -322,7 +364,8 @@ class LinuxTopDock:
             shell.pack_forget()
         for key in self.quick_order:
             if key not in self.quick_hidden and (key != "search" or self.show_window_search):
-                shells[key].pack(side="left", padx=2)
+                shells[key].pack(side="left", padx=3)
+        self.root.after_idle(self._fit_strip)
 
     def _quick_drag_start(self, action, event):
         self.quick_drag = (action, event.x_root, event.y_root)
@@ -363,7 +406,7 @@ class LinuxTopDock:
         style = ttk.Style(self.root)
         self.dock_style_images = []
         palettes = {
-            "Action": ("#1f2229", "#272a31"),
+            "Action": ("#23262d", "#292c33"),
             "Paste": ("#201e33", "#2b254b"),
             "Shot": ("#1e1d30", "#252142"),
             "PinOn": ("#381434", "#5b1c53"),
@@ -375,15 +418,15 @@ class LinuxTopDock:
             images = []
             for state_fill, state_border in ((fill, border), ("#242932", "#44474d"),
                                               (fill, self.COLORS["primary"]), ("#191b21", border)):
-                shape = Image.new("RGB", (36, 36), self.COLORS["background"])
+                shape = Image.new("RGB", (144, 144), self.COLORS["background"])
                 draw = ImageDraw.Draw(shape)
-                draw.rounded_rectangle((0, 0, 35, 35), radius=11, fill=state_fill, outline=state_border)
-                images.append(self._tk_image(shape))
+                draw.rounded_rectangle((0, 0, 143, 143), radius=52, fill=state_fill, outline=state_border, width=4)
+                images.append(self._tk_image(shape.resize((36, 36), Image.Resampling.LANCZOS)))
             normal, hover, focus, pressed = images
             self.dock_style_images.extend(images)
             element = f"TopDock.{name}.surface"
             style.element_create(element, "image", normal, ("pressed", pressed),
-                                 ("focus", focus), ("active", hover), border=12, padding=2, sticky="nsew")
+                                 ("focus", focus), ("active", hover), border=14, padding=2, sticky="nsew")
             style_name = f"TopDock.{name}.TButton"
             style.layout(style_name, [(element, {"sticky": "nsew", "children": [
                 ("Button.padding", {"sticky": "nsew", "children": [("Button.label", {"sticky": "nsew"})]})
@@ -392,16 +435,16 @@ class LinuxTopDock:
             style.configure(style_name, foreground=self.COLORS["text"],
                             anchor="w" if is_card else "center",
                             padding=(8, 0) if is_card else 0,
-                            font=("Inter", 9 if is_card else 8, "bold"))
+                            font=(self.label_family, -14 if is_card else -9, "bold"))
 
-    def _tool_button(self, parent, text, command, width=40, style="Action", icon=None):
-        shell = tk.Frame(parent, width=width, height=40, bg=self.COLORS["background"])
+    def _tool_button(self, parent, text, command, width=50, style="Action", icon=None):
+        shell = tk.Frame(parent, width=width, height=50, bg=self.COLORS["background"])
         shell.pack_propagate(False)
         button = ttk.Button(shell, text=text, command=command, style=f"TopDock.{style}.TButton",
                             cursor="hand2", takefocus=True)
         if icon:
             button.icon = self._tool_icon(icon)
-            button.configure(image=button.icon, compound="top")
+            button.configure(image=button.icon, compound="top" if text else "none")
         button.pack(fill="both", expand=True)
         return button
 
@@ -422,8 +465,8 @@ class LinuxTopDock:
         mask = Image.new("L", image.size)
         ImageDraw.Draw(mask).rounded_rectangle((0, 0, size - 1, size - 1), radius=19, fill=255)
         image.putalpha(mask)
-        draw.line((23, 39, 34, 28, 45, 39), fill="white", width=4, joint="curve")
-        return self._tk_image(image.resize((34, 34), Image.Resampling.LANCZOS))
+        draw.line((24, 38, 34, 20, 44, 38), fill="white", width=4, joint="curve")
+        return self._tk_image(image.resize((42, 42), Image.Resampling.LANCZOS))
 
     def _tool_icon(self, name):
         image = Image.new("RGBA", (32, 32))
@@ -435,9 +478,9 @@ class LinuxTopDock:
             draw.line((11, 16, 21, 16), fill=ink, width=2)
             draw.line((11, 21, 20, 21), fill=ink, width=2)
         elif name == "shot":
-            for x, y, dx, dy in ((4, 4, 1, 1), (27, 4, -1, 1), (4, 27, 1, -1), (27, 27, -1, -1)):
-                draw.line((x + 7 * dx, y, x, y, x, y + 7 * dy), fill=ink, width=2)
-            draw.ellipse((13, 13, 18, 18), fill=ink)
+            draw.rounded_rectangle((3, 9, 29, 27), radius=4, outline=ink, width=2)
+            draw.line((9, 9, 12, 5, 20, 5, 23, 9), fill=ink, width=2)
+            draw.ellipse((11, 13, 21, 23), outline=ink, width=2)
         elif name == "auto":
             draw.ellipse((4, 4, 27, 27), outline=ink, width=2)
             draw.ellipse((10, 10, 21, 21), outline=ink, width=2)
@@ -455,7 +498,9 @@ class LinuxTopDock:
                 draw.line((x, y, x + dx, y + dy), fill=ink, width=3)
             draw.ellipse((5, 5, 26, 26), outline=ink, width=2)
             draw.ellipse((12, 12, 19, 19), outline=ink, width=2)
-        return self._tk_image(image.resize((16, 16), Image.Resampling.LANCZOS))
+        if name == "pin":
+            image = image.rotate(-38, resample=Image.Resampling.BICUBIC)
+        return self._tk_image(image.resize((24, 24), Image.Resampling.LANCZOS))
 
     def _drag_start(self, event):
         self.drag_origin = (event.x_root, event.y_root, self.x, self.shown_y)
@@ -468,22 +513,25 @@ class LinuxTopDock:
         if abs(event.x_root - px) + abs(event.y_root - py) < 4 and not self.drag_moved:
             return
         self.drag_moved = True
-        screen_width = self.root.winfo_screenwidth()
-        screen_height = self.root.winfo_screenheight()
-        visible_width = 60 if self.collapsed else self.width
-        visible_height = 60 if self.collapsed else self.HEIGHT
-        self.x = max(0, min(screen_width - visible_width, start_x + event.x_root - px))
-        self.shown_y = max(0, min(screen_height - visible_height, start_y + event.y_root - py))
-        self.hidden_y = -(self.HEIGHT - self.EDGE_HEIGHT)
+        previous_monitor = self.monitor
+        self.monitor = self._monitor_at(event.x_root, event.y_root)
+        if previous_monitor != self.monitor:
+            self._fit_strip()
+        self._place(start_x + event.x_root - px, start_y + event.y_root - py)
         self.is_shown = True
         self._set_geometry(self.shown_y)
 
-    def _drag_end(self, _event):
-        if self.collapsed and self.drag_moved:
-            self.circle.after_idle(lambda: self.circle.configure(command=self.expand_dock))
+    def _drag_end(self, event):
+        if self.drag_origin is None:
+            return
+        collapse = (event.widget is self.logo and not self.drag_moved
+                    and 0 <= event.x < self.logo.winfo_width() and 0 <= event.y < self.logo.winfo_height())
         if self.drag_moved:
+            self.ui_settings["x"] = self.x
             self._save_ui_settings()
         self.drag_origin = None
+        if collapse:
+            self.collapse_dock()
 
     def collapse_dock(self):
         if self.settings_window:
@@ -505,7 +553,7 @@ class LinuxTopDock:
         self.collapsed = False
         self.circle.pack_forget()
         self.outer.pack(fill="both", expand=True)
-        self.x = max(0, min(self.x, self.root.winfo_screenwidth() - self.width))
+        self._place(self.x, self.shown_y)
         self._set_geometry(self.shown_y)
         self.reveal()
 
@@ -518,7 +566,7 @@ class LinuxTopDock:
             return
         self._shape_size = (width, height, self.collapsed)
         image = Image.new("1", (width, height))
-        radius = min(width, height) // 2 if self.collapsed else 20
+        radius = min(width, height) // 2 if self.collapsed else 25
         ImageDraw.Draw(image).rounded_rectangle((0, 0, width - 1, height - 1), radius=radius, fill=1)
         # X11 bitmaps store the leftmost pixel in the least significant bit.
         reverse_bits = bytes(int(f"{value:08b}"[::-1], 2) for value in range(256))
@@ -572,7 +620,7 @@ class LinuxTopDock:
         self.clipboard_window = window
         window.title("Clipboard preview")
         window.configure(bg=self.COLORS["background"])
-        window.geometry(f"500x350+{max(0, self.x + self.width - 500)}+{self.shown_y + self.HEIGHT + 8}")
+        window.geometry(f"500x350{self._popup_position(500, 350)}")
         window.attributes("-topmost", True)
         header = tk.Frame(window, bg=self.COLORS["background"])
         header.pack(fill="x", padx=14, pady=10)
@@ -612,8 +660,11 @@ class LinuxTopDock:
                 size["value"] = max(10, min(32, size["value"] + delta))
                 text.configure(font=("DejaVu Sans Mono", size["value"]))
                 zoom.configure(text=f"{round(size['value'] / 12 * 100)}%")
-        tk.Button(header, text="+", width=3, command=lambda: adjust(2)).pack(side="right")
-        tk.Button(header, text="−", width=3, command=lambda: adjust(-2)).pack(side="right")
+        for label, delta in (("+", 2), ("−", -2)):
+            tk.Button(header, text=label, width=3, command=lambda d=delta: adjust(d),
+                      bg=self.COLORS["surface"], fg=self.COLORS["text"], relief="flat",
+                      highlightcolor=self.COLORS["primary"]).pack(side="right", padx=2)
+        window.bind("<Escape>", lambda _: window.destroy())
         window.protocol("WM_DELETE_WINDOW", lambda: (window.destroy(), setattr(self, "clipboard_window", None)))
 
     def _finish_window_setup(self):
@@ -621,7 +672,15 @@ class LinuxTopDock:
         self.window_service.apply_overlay_hints(self.root.winfo_id())
 
     def _reassert_overlay(self):
-        if self.capture_busy:
+        monitors = self._read_monitors()
+        if self.monitors != monitors:
+            self.monitors = monitors
+            self.monitor = self._monitor_at(self.x, self.shown_y)
+            self._fit_strip()
+            self._place(self.x, self.shown_y)
+            self._set_geometry(self.shown_y)
+            self.edge_entered_at = None
+        if self.capture_busy or not self.is_shown:
             self.root.after(2500, self._reassert_overlay)
             return
         try:
@@ -650,12 +709,30 @@ class LinuxTopDock:
             self._set_status(f"Reveal hotkey unavailable: {exc}", "warning", duration=7000)
 
     def _refresh_windows(self, schedule=True):
-        scroll_position = self.window_canvas.xview()[0]
-        self.windows = self.window_service.list_windows()
-        if self.search_query:
-            query = self.search_query.casefold()
-            self.windows = [item for item in self.windows
-                            if query in item.application.casefold() or query in item.title.casefold()]
+        listed = {w.window_id: w for w in self.window_service.list_windows()}
+        self.window_order = [key for key in self.window_order if key in listed]
+        known = set(self.window_order)
+        self.window_order.extend(key for key in listed if key not in known)
+        query = self.search_query.casefold()
+        self.windows = [listed[key] for key in self.window_order
+                        if query in listed[key].application.casefold() or query in listed[key].title.casefold()]
+        active = self.window_service.active_window_id()
+        active = int(active, 16) if active else None
+        signature = (self.window_service.available, tuple((w.window_id, w.application) for w in self.windows))
+        if signature != self.strip_signature:
+            self.strip_signature = signature
+            self._build_window_strip()
+            self._fit_strip()
+            self.window_frame.update_idletasks()
+            self._update_window_scrollregion()
+            self._mark_active(active, reveal=active != self.active_id)
+        elif active != self.active_id:
+            self._mark_active(active, reveal=True)
+        self.active_id = active
+        if schedule:
+            self.root.after(1800, self._refresh_windows)
+
+    def _build_window_strip(self):
         self.card_slots = []
         for widget in self.window_frame.winfo_children():
             widget.destroy()
@@ -677,14 +754,15 @@ class LinuxTopDock:
                 font=("Inter", 9),
             ).pack(expand=True)
         else:
-            active_id = self.window_service.active_window_id()
-            visible_ids = {window.window_id for window in self.windows}
+            visible_ids = {window.window_id: window for window in self.windows}
             self.window_icons = {key: icon for key, icon in self.window_icons.items() if key in visible_ids}
-            for key, icon in self.window_service.window_icons(visible_ids - self.window_icons.keys()).items():
+            for key, icon in self.window_service.window_icons(visible_ids.keys() - self.window_icons.keys()).items():
+                window = visible_ids[key]
+                if not icon:
+                    icon = desktop_icon(getattr(window, "wm_class", ""), window.application)
                 self.window_icons[key] = self._card_icon(icon)
             for index, window in enumerate(self.windows):
-                active = active_id and int(window.window_id, 16) == int(active_id, 16)
-                slot = tk.Frame(self.window_frame, width=140, height=44, bg=self.COLORS["background"])
+                slot = tk.Frame(self.window_frame, width=140, height=55, bg=self.COLORS["background"])
                 slot.pack(side="left")
                 slot.pack_propagate(False)
                 card = ttk.Button(
@@ -693,7 +771,7 @@ class LinuxTopDock:
                     image=self.window_icons[window.window_id],
                     compound="left",
                     command=lambda selected=window: self.activate_window(selected),
-                    style="TopDock.CardActive.TButton" if active else "TopDock.Card.TButton",
+                    style="TopDock.Card.TButton",
                     cursor="hand2",
                     takefocus=True,
                 )
@@ -705,82 +783,104 @@ class LinuxTopDock:
                     card.bind("<FocusIn>", lambda _event, badge=hint: badge.place(relx=1, x=-9, y=2, anchor="ne"))
                     card.bind("<FocusOut>", lambda _event, badge=hint: badge.place_forget())
                 card.pack(fill="both", expand=True, padx=3)
-                if active:
-                    indicator = tk.Frame(card, width=24, height=2, bg=self.COLORS["primary"])
-                    indicator.place(relx=0.5, rely=1, y=-2, anchor="s")
-                    indicator.bind("<Button-1>", lambda _event, button=card: button.invoke())
-                    indicator.bind("<Button-2>", lambda _event, selected=window: self._close_window(selected))
+                card.indicator = tk.Frame(card, width=24, height=3, bg=self.COLORS["primary"])
+                card.indicator.bind("<Button-1>", lambda _event, button=card: button.invoke())
+                card.indicator.bind("<Button-2>", lambda _event, selected=window: self._close_window(selected))
+                card.bind("<FocusIn>", lambda _, i=index: self._show_card(i), add="+")
+                card.bind("<Left>", lambda _, i=index: self._focus_card(i - 1))
+                card.bind("<Right>", lambda _, i=index: self._focus_card(i + 1))
                 self.card_slots.append((slot, card, window.application))
                 card.bind("<Button-2>", lambda _event, selected=window: self._close_window(selected))
                 card.bind("<Button-4>", lambda _event: self._scroll_windows(-3))
                 card.bind("<Button-5>", lambda _event: self._scroll_windows(3))
 
-        self.window_frame.update_idletasks()
-        self._update_window_scrollregion()
-        self.window_canvas.xview_moveto(scroll_position)
-        self.window_count_label.configure(
-            text=f"{len(self.windows)} open applications · slide to view all"
-        )
-        if schedule:
-            self.root.after(1800, self._refresh_windows)
+    def _mark_active(self, active, reveal):
+        for i, (window, (_, card, _)) in enumerate(zip(self.windows, self.card_slots)):
+            selected = active == int(window.window_id, 16)
+            card.configure(style="TopDock.CardActive.TButton" if selected else "TopDock.Card.TButton")
+            if selected:
+                card.indicator.place(relx=0.5, rely=1, y=-2, anchor="s")
+                if reveal:
+                    self._show_card(i)
+            else:
+                card.indicator.place_forget()
+
+    def _focus_card(self, index):
+        if 0 <= index < len(self.card_slots):
+            self.card_slots[index][1].focus_set()
+        return "break"
+
+    def _show_card(self, index):
+        width = self._card_width()
+        left = self.window_canvas.canvasx(0)
+        viewport = self.window_canvas.winfo_width()
+        target = min(index * width, max(left, (index + 1) * width - viewport))
+        self.window_canvas.xview_moveto(target / (len(self.card_slots) * width))
+
+    def _card_width(self):
+        return 130 if self.compact_mode else 184
+
+    def _fit_strip(self):
+        # The fixed columns include the mark, rules, canvas margins and tool spacing.
+        brand_width = 165 if self.monitor[2] < 1100 else 201
+        self.brand.configure(width=brand_width)
+        fixed = 62 + brand_width + self.tools_frame.winfo_reqwidth()
+        cards = len(self.card_slots) * self._card_width() or 204
+        self.content_width = fixed + cards
+        width = self._dock_width()
+        if self.width != width:
+            centered = "x" not in self.ui_settings and not self.drag_origin
+            x = self.monitor[0] + (self.monitor[2] - width) // 2 if centered else self.x
+            self._place(x, self.shown_y)
+            self._set_geometry(self.shown_y)
 
     def _card_icon(self, raw_icon):
-        tile = Image.new("RGBA", (34, 27))
+        tile = Image.new("RGBA", (39, 34))
         draw = ImageDraw.Draw(tile)
-        draw.rounded_rectangle((0, 0, 26, 26), radius=8, fill="#2b2e35", outline="#373941")
+        draw.rounded_rectangle((0, 0, 33, 33), radius=9, fill="#2b2e35", outline="#373941")
         if raw_icon:
             width, height, pixels = raw_icon
             icon = Image.frombytes("RGBA", (width, height), pixels)
-            icon.thumbnail((18, 18), Image.Resampling.LANCZOS)
-            tile.alpha_composite(icon, ((27 - icon.width) // 2, (27 - icon.height) // 2))
+            icon.thumbnail((24, 24), Image.Resampling.LANCZOS)
+            tile.alpha_composite(icon, ((34 - icon.width) // 2, (34 - icon.height) // 2))
         else:
-            draw.rounded_rectangle((6, 7, 20, 19), radius=2, outline="#b8c2d1")
-            draw.line((7, 10, 19, 10), fill="#b8c2d1")
+            draw.rounded_rectangle((6, 7, 27, 26), radius=4, fill="#94a3b8", outline="#e2e8f0")
         return self._tk_image(tile)
 
     def _update_window_scrollregion(self, _event=None):
         viewport_width = max(1, self.window_canvas.winfo_width())
-        preferred_width = 130 if self.compact_mode else 146
-        columns = max(1, viewport_width // preferred_width)
-        slot_width = max(1, viewport_width // columns)
-        font = tkfont.Font(font=("Inter", 9, "bold"))
+        slot_width = self._card_width()
+        font = tkfont.Font(font=(self.label_family, -14, "bold"))
         for slot, card, name in self.card_slots:
             slot.configure(width=slot_width)
             label = name
-            while len(label) > 1 and font.measure(label + "…") > slot_width - 54:
-                label = label[:-1]
+            if font.measure(label) > slot_width - 68:
+                while len(label) > 1 and font.measure(label + "…") > slot_width - 68:
+                    label = label[:-1]
             card.configure(text=label + "…" if label != name else name)
         requested_width = len(self.card_slots) * slot_width if self.card_slots else viewport_width
         self.window_canvas.itemconfigure(
             self.window_canvas_item,
             width=max(requested_width, viewport_width),
-            height=44,
+            height=55,
         )
-        self.window_canvas.configure(scrollregion=(0, 0, max(requested_width, viewport_width), 44))
+        self.window_canvas.configure(scrollregion=(0, 0, max(requested_width, viewport_width), 55))
 
-    def _draw_slider(self, first, last):
-        first, last = float(first), float(last)
-        width = max(1, self.window_scrollbar.winfo_width())
-        self.window_scrollbar.delete("all")
-        self.window_scrollbar.create_line(3, 6, width - 3, 6, fill=self.COLORS["surface"], width=4, capstyle="round")
-        if last - first < 0.999:
-            self.window_scrollbar.create_line(max(3, first * width), 6, min(width - 3, last * width), 6,
-                fill="#7d879a", width=4, capstyle="round")
+    def _draw_track(self, first, last):
+        width = max(1, self.track.winfo_width() - 6)
+        self.track.delete("all")
+        self.track.create_line(3, 6, 3 + width, 6, fill="#20232b", width=5, capstyle="round")
+        self.track.create_line(3 + float(first) * width, 6, 3 + float(last) * width, 6,
+                               fill="#424855", width=5, capstyle="round")
 
-    def _slider_press(self, event):
+    def _track_press(self, event):
         first, last = self.window_canvas.xview()
-        width = max(1, self.window_scrollbar.winfo_width())
-        if first * width <= event.x <= last * width:
-            self.slider_anchor = (event.x, first)
-        else:
-            first = max(0, event.x / width - (last - first) / 2)
-            self.window_canvas.xview_moveto(first)
-            self.slider_anchor = (event.x, self.window_canvas.xview()[0])
+        fraction = event.x / max(1, self.track.winfo_width())
+        self.track_offset = fraction - first if first <= fraction <= last else (last - first) / 2
+        self._track_drag(event)
 
-    def _slider_drag(self, event):
-        if hasattr(self, "slider_anchor"):
-            x, first = self.slider_anchor
-            self.window_canvas.xview_moveto(first + (event.x - x) / max(1, self.window_scrollbar.winfo_width()))
+    def _track_drag(self, event):
+        self.window_canvas.xview_moveto(event.x / max(1, self.track.winfo_width()) - self.track_offset)
 
     def _resize_window_strip(self, event):
         self.window_canvas.itemconfigure(self.window_canvas_item, height=event.height)
@@ -891,14 +991,14 @@ class LinuxTopDock:
         prompt = canvas.create_text(
             screen_width // 2,
             42,
-            text="Drag to capture  ·  Esc or right-click to cancel",
+            text="Drag to capture a screenshot  ·  Esc to cancel",
             fill="white",
             font=("Inter", 13, "bold"),
         )
         canvas.create_rectangle(
-            screen_width // 2 - 190,
+            screen_width // 2 - 242,
             18,
-            screen_width // 2 + 190,
+            screen_width // 2 + 242,
             66,
             outline=self.COLORS["primary"],
             width=2,
@@ -1002,8 +1102,9 @@ class LinuxTopDock:
             self.auto_menu.grab_release()
 
     def select_click_area(self):
-        if self.click_area_pending or self.clicker.selection_window:
+        if self.capture_busy or self.click_area_pending or self.clicker.selection_window:
             return
+        self.auto_menu.unpost()
         self.clicker.stop()
         self._update_control_states()
         self.hide(force=True)
@@ -1011,9 +1112,11 @@ class LinuxTopDock:
 
         def begin_selection():
             self.click_area_pending = False
-            self.clicker.select_area()
+            self.clicker.select_area(dock_style=True)
             selector = self.clicker.selection_window
-            if selector is not None and self.pinned:
+            if selector is None:
+                self.reveal()
+            elif self.pinned:
                 selector.bind("<Destroy>", lambda event: self.root.after_idle(self.reveal)
                               if event.widget is selector else None, add="+")
 
@@ -1098,16 +1201,29 @@ class LinuxTopDock:
                   fg=self.COLORS["text"], relief="flat", cursor="hand2",
                   highlightbackground=panel, highlightcolor=self.COLORS["primary"]).pack(side="right")
 
+        tabs = ttk.Notebook(window, style="TopDock.TNotebook")
+        style = ttk.Style(window)
+        style.configure("TopDock.TNotebook", background=panel, borderwidth=0)
+        style.configure("TopDock.TNotebook.Tab", padding=(14, 6), font=("Inter", 10),
+                        background=self.COLORS["surface"], foreground=self.COLORS["text"])
+        style.map("TopDock.TNotebook.Tab", background=[("selected", "#48213f")],
+                  foreground=[("selected", "#fff3fd")])
+        tabs.pack(fill="both", expand=True, padx=14, pady=6)
+        dock, tools, shortcuts = (tk.Frame(tabs, bg=panel, pady=8) for _ in range(3))
+        for page, name in ((dock, "Dock"), (tools, "Tools"), (shortcuts, "Shortcuts")):
+            tabs.add(page, text=name)
+        tabs.enable_traversal()
+
         def checkbox(text, value, apply):
             state = tk.BooleanVar(window, value=value)
-            tk.Checkbutton(window, text=text, variable=state, command=lambda: apply(state.get()),
+            tk.Checkbutton(dock, text=text, variable=state, command=lambda: apply(state.get()),
                            bg=panel, fg=self.COLORS["text"], activebackground=panel,
                            activeforeground=self.COLORS["text"], selectcolor=self.COLORS["surface"],
                            highlightbackground=panel, highlightcolor=self.COLORS["primary"]
                            ).pack(anchor="w", padx=17, pady=2)
 
         checkbox("Keep dock open", self.pinned, self._set_pinned)
-        edge_row = tk.Frame(window, bg=panel)
+        edge_row = tk.Frame(dock, bg=panel)
         edge_row.pack(fill="x", padx=20, pady=6)
         tk.Label(edge_row, text="Open at top edge", bg=panel,
                  fg=self.COLORS["text"]).pack(side="left", padx=(0, 8))
@@ -1122,25 +1238,25 @@ class LinuxTopDock:
         checkbox("Compact window cards", self.compact_mode, self._set_compact_mode)
         checkbox("Show window search", self.show_window_search, self._set_search_visibility)
 
-        def settings_button(text, command, foreground=None, background=None):
-            tk.Button(window, text=text, command=command, relief="flat", cursor="hand2",
+        def settings_button(parent, text, command, foreground=None, background=None):
+            tk.Button(parent, text=text, command=command, relief="flat", cursor="hand2",
                       fg=foreground or self.COLORS["text"], bg=background or self.COLORS["surface"],
                       highlightbackground=self.COLORS["border"], highlightcolor=self.COLORS["primary"],
                       padx=10, pady=5).pack(fill="x", padx=19, pady=(5, 0))
 
-        settings_button("Open Zoom Clipboard", self._open_zoom_clipboard, background="#243345")
-        self.zoom_status = tk.Label(window, bg=panel, fg=self.COLORS["muted"], wraplength=285, justify="left")
-        self.zoom_divider = tk.Frame(window, bg=self.COLORS["border"], height=1)
+        settings_button(tools, "Open Zoom Clipboard", self._open_zoom_clipboard, background="#243345")
+        self.zoom_status = tk.Label(tools, bg=panel, fg=self.COLORS["muted"], wraplength=285, justify="left")
+        self.zoom_divider = tk.Frame(tools, bg=self.COLORS["border"], height=1)
         self.zoom_divider.pack(fill="x", padx=20, pady=(8, 10))
-        tk.Label(window, text="Ctrl + Alt + Space  ·  Show or hide TopDock\n"
-                              "PASTE  ·  Type host clipboard into VDI\n"
-                              "AUTO  ·  Start, stop, or select click area\n"
-                              "SHOT  ·  Drag any screen area to copy it\n"
+        tk.Label(shortcuts, text="Ctrl + Alt + Space  ·  Show or hide TopDock\n"
+                              "Left / Right  ·  Move between focused windows\n"
+                              "Space  ·  Activate the focused button\n"
+                              "Esc  ·  Cancel a selection\n"
                               "Alt + 1–9  ·  Switch windows when focused\n"
                               "Middle-click  ·  Close a window",
                  justify="left", bg=panel, fg=self.COLORS["muted"],
                  font=("Inter", 9)).pack(anchor="w", padx=20)
-        choices = tk.Frame(window, bg=panel)
+        choices = tk.Frame(tools, bg=panel)
         choices.pack(anchor="w", padx=17, pady=(5, 0))
         tk.Label(choices, text="Quick buttons", bg=panel, fg=self.COLORS["muted"]).pack(side="left", padx=(3, 5))
         for key, label in (("paste", "Paste"), ("shot", "Shot"), ("auto", "Auto")):
@@ -1150,18 +1266,17 @@ class LinuxTopDock:
                            bg=panel, fg=self.COLORS["text"], selectcolor=self.COLORS["surface"],
                            activebackground=panel, activeforeground=self.COLORS["text"],
                            highlightbackground=panel, highlightcolor=self.COLORS["primary"]).pack(side="left")
-        settings_button("Preview local clipboard", self.show_clipboard_preview)
-        settings_button("Collapse to circle", self.collapse_dock)
-        settings_button("Exit TopDock", self.exit, "#fca5a5", "#36242c")
+        settings_button(tools, "Preview local clipboard", self.show_clipboard_preview)
+        settings_button(dock, "Collapse to circle", self.collapse_dock)
+        settings_button(dock, "Exit TopDock", self.exit, "#fca5a5", "#36242c")
         tk.Label(window, text="Made with ♥ by Aditya Rathee", font=("Inter", 9, "bold"),
                  bg=panel, fg="#d8b4fe").pack(pady=(10, 12))
 
         window.update_idletasks()
         panel_width = max(320, window.winfo_reqwidth())
         panel_height = window.winfo_reqheight()
-        settings_y = min(self.shown_y + self.HEIGHT + 8, max(0, self.root.winfo_screenheight() - panel_height))
         window.minsize(panel_width, 1)
-        window.geometry(f"+{max(0, self.x + self.width - panel_width)}+{settings_y}")
+        window.geometry(self._popup_position(panel_width, panel_height))
         window.protocol("WM_DELETE_WINDOW", close_settings)
         window.bind("<Escape>", close_settings)
 
@@ -1204,6 +1319,7 @@ class LinuxTopDock:
 
     def _set_compact_mode(self, compact):
         self.compact_mode = compact
+        self._fit_strip()
         self._update_window_scrollregion()
         self._save_ui_settings()
 
@@ -1221,8 +1337,8 @@ class LinuxTopDock:
         self.pin_button.configure(style="TopDock.PinOn.TButton" if self.pinned else "TopDock.Action.TButton")
         if hasattr(self, "clicker"):
             running = self.clicker.clicking
-            self.auto_button.configure(text="ON" if running else "AUTO",
-                                       style="TopDock.AutoOn.TButton" if running else "TopDock.Action.TButton")
+            self.auto_button.configure(text="AUTO ON" if running else "AUTO",
+                                       style="TopDock.AutoOn.TButton" if running else "TopDock.Paste.TButton")
 
     def _module_status(self, message, message_type="info"):
         self.ui_queue.put(lambda: self._handle_module_status(message, message_type))
@@ -1239,14 +1355,12 @@ class LinuxTopDock:
             "info": self.COLORS["muted"],
             "progress": self.COLORS["primary"],
         }
-        self.status_label.configure(text=str(message)[:34], fg=colors.get(message_type, self.COLORS["muted"]))
-        self.status_until = time.monotonic() + duration / 1000
-
-    def _update_clock(self):
-        if time.monotonic() >= self.status_until:
-            now = datetime.now().strftime("%a, %I:%M %p").replace(" 0", " ")
-            self.status_label.configure(text=now, fg=self.COLORS["muted"])
-        self.root.after(1000, self._update_clock)
+        self.status_label.configure(text=str(message), fg=colors.get(message_type, self.COLORS["text"]))
+        self.status_label.place(relx=0.5, rely=1, anchor="s")
+        self.status_label.lift()
+        if self.status_timer:
+            self.root.after_cancel(self.status_timer)
+        self.status_timer = self.root.after(duration, self.status_label.place_forget)
 
     def _set_edge_reveal_mode(self, mode):
         self.edge_reveal_mode = mode
@@ -1262,7 +1376,7 @@ class LinuxTopDock:
         return self.edge_reveal_mode
 
     def _track_pointer(self):
-        if (self.capture_busy or self.settings_window or self.search_open
+        if (self.collapsed or self.drag_origin or self.capture_busy or self.settings_window or self.search_open
                 or self.click_area_pending or self.clicker.selection_window or self.auto_menu.winfo_ismapped()):
             self.edge_entered_at = None
             self.root.after(70, self._track_pointer)
@@ -1274,7 +1388,8 @@ class LinuxTopDock:
 
         now = time.monotonic()
         mode = self._effective_edge_reveal_mode()
-        if 0 <= pointer_y <= 2 and mode != "shortcut":
+        if (self.monitor[1] <= pointer_y <= self.monitor[1] + 2
+                and self.x <= pointer_x < self.x + self.width and mode != "shortcut"):
             if self.is_shown and not self.collapsed:
                 self.last_inside = now
             else:
@@ -1295,7 +1410,7 @@ class LinuxTopDock:
         self.root.after(70, self._track_pointer)
 
     def _toggle_dock(self):
-        if self.capture_busy:
+        if self.capture_busy or self.click_area_pending or self.clicker.selection_window:
             return
         if self.is_shown and not self.collapsed and not self.settings_window:
             self.hide()
@@ -1303,7 +1418,7 @@ class LinuxTopDock:
             self.reveal()
 
     def reveal(self):
-        if self.capture_busy:
+        if self.capture_busy or self.click_area_pending or self.clicker.selection_window:
             return
         self.edge_entered_at = None
         self.last_inside = time.monotonic()
@@ -1312,7 +1427,9 @@ class LinuxTopDock:
             self.expand_dock()
             return
         self.is_shown = True
-        self._animate_to(self.shown_y)
+        self._set_geometry(self.shown_y)
+        self.root.deiconify()
+        self.root.lift()
 
     def hide(self, force=False):
         if self.collapsed:
@@ -1322,22 +1439,7 @@ class LinuxTopDock:
         self._close_search()
         self.is_shown = False
         self.edge_entered_at = None
-        self._animate_to(self.hidden_y)
-
-    def _animate_to(self, target_y):
-        if self.animation_id:
-            self.root.after_cancel(self.animation_id)
-            self.animation_id = None
-
-        current_y = self.root.winfo_y()
-        distance = target_y - current_y
-        if abs(distance) <= 2:
-            self._set_geometry(target_y)
-            return
-        step = max(-16, min(16, distance))
-        next_y = current_y + step
-        self._set_geometry(next_y)
-        self.animation_id = self.root.after(12, lambda: self._animate_to(target_y))
+        self.root.withdraw()
 
     def _set_geometry(self, y):
         y_position = f"+{y}"

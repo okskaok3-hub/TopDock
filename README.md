@@ -17,14 +17,12 @@ Open [Releases](https://github.com/okskaok3-hub/TopDock/releases) for the curren
 | Edition | Current package | Requirements |
 | --- | --- | --- |
 | Windows portable | [TopDock-Windows-v1.4.1.zip](https://github.com/okskaok3-hub/TopDock/releases/download/v1.4.1/TopDock-Windows-v1.4.1.zip) | Windows x64; includes TopDock and Zoom Clipboard dashboard |
-| Linux portable | [TopDock-Linux-Ubuntu24-x64.tar.gz](https://github.com/okskaok3-hub/TopDock/releases/download/v1.4.0/TopDock-Linux-Ubuntu24-x64.tar.gz) | Ubuntu 24.04 x64, X11. Includes the TopDock binary and Zoom Clipboard |
+| Linux portable | [TopDock-Linux-Ubuntu24-x64.tar.gz](https://github.com/okskaok3-hub/TopDock/releases/download/v1.4.2/TopDock-Linux-Ubuntu24-x64.tar.gz) | Ubuntu 24.04 x64, X11. Includes the TopDock binary and Zoom Clipboard |
 | Other Linux architectures | Build from source | Python 3, Tk, X11 and the system tools listed below |
 
-**[Linux v1.4.0](https://github.com/okskaok3-hub/TopDock/releases/tag/v1.4.0)** brings the
-Windows dock styling to X11, including rounded controls, application icons, a
-magenta active-window marker, and a high-contrast screenshot cursor. Startup
-and Zoom Clipboard are in Settings. Search is hidden by default, click areas
-reset on restart, and the top edge waits 0.75 seconds before revealing the dock.
+**[Linux v1.4.2](https://github.com/okskaok3-hub/TopDock/releases/tag/v1.4.2)** adds click-to-collapse. Click the magenta TopDock icon to collapse the dock into a circle, click the circle to expand it, or drag either to move it. The dock stays on its monitor and preserves window order and scrolling during refreshes.
+
+On the first **AUTO** click each run, drag across the desktop snapshot to select a click area. Press Escape to cancel. Click **AUTO** again to start, stop, or choose a new area. The selector works on X11 without a compositor.
 
 The [v1.3.0 Linux binary](https://github.com/okskaok3-hub/TopDock/releases/download/v1.3.0/TopDock-Linux-x86_64)
 is available for the older glibc 2.31 baseline.
@@ -40,7 +38,7 @@ for how the Windows and Linux versions developed.
 - **PASTE:** type the host clipboard into a supported VDI client.
 - **SHOT:** drag any desktop region and copy its image to the host clipboard.
 - Lossless screenshots at original pixel dimensions; a 4K selection stays 4K.
-- **AUTO:** toggle the built-in auto-clicker; choose its area in Settings.
+- **AUTO:** choose an area and start or stop the built-in auto-clicker.
 - Draggable dock and a Settings action that collapses it into a movable circle.
 - Drag quick buttons into your preferred order, or hide them in Settings.
 - **Open Zoom Clipboard:** launch the companion dashboard from Linux Settings. Windows packages include the native dashboard.

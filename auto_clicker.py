@@ -36,34 +36,65 @@ class AutoClicker:
         self.listener = None
         self.click_thread = None
 
-    def select_area(self):
+    def select_area(self, dock_style=False):
         """Show fullscreen area selection UI."""
         if self.selection_window is not None:
             return
         self.on_status("Select click area...", "info")
 
+        desktop = None
+        if dock_style:
+            # X11 without a compositor ignores Tk window alpha. Capture before mapping
+            # the selector so the pixels under the crosshair remain visible.
+            from PIL import ImageGrab, features
+            try:
+                if features.check_feature("xcb"):
+                    image = ImageGrab.grab(xdisplay=self.root.winfo_screen())
+                else:
+                    image = pyautogui.screenshot()
+                image = image.convert("RGB")
+                if image.size != (self.root.winfo_screenwidth(), self.root.winfo_screenheight()):
+                    raise ValueError("X11 desktop dimensions changed")
+                header = f"P6\n{image.width} {image.height}\n255\n".encode()
+                desktop = tk.PhotoImage(master=self.root, data=header + image.tobytes(), format="PPM")
+            except Exception as exc:
+                self.on_status(f"Could not open the area selector: {exc}", "error")
+                return
+
         self.selection_window = tk.Toplevel(self.root)
-        self.selection_window.attributes("-fullscreen", True)
-        self.selection_window.attributes("-alpha", 0.3)
+        if dock_style:
+            self.selection_window.overrideredirect(True)
+            self.selection_window.geometry(f"{self.root.winfo_screenwidth()}x{self.root.winfo_screenheight()}+0+0")
+        else:
+            self.selection_window.attributes("-fullscreen", True)
+        background = "#080a0f" if dock_style else "grey"
+        self.selection_outline = "#e20acf" if dock_style else "#7c3aed"
+        if not dock_style:
+            self.selection_window.attributes("-alpha", 0.3)
         self.selection_window.attributes("-topmost", True)
-        self.selection_window.configure(background="grey")
+        self.selection_window.configure(background=background)
 
         self.canvas = tk.Canvas(
             self.selection_window,
             cursor="cross",
-            bg="grey",
+            bg=background,
             highlightthickness=0,
         )
         self.canvas.pack(fill="both", expand=True)
 
-        self.select_label = tk.Label(
-            self.selection_window,
-            text="Click and drag to select the area. Release to confirm.",
-            font=("Segoe UI", 20),
-            fg="white",
-            bg="grey",
-        )
-        self.select_label.place(relx=0.5, rely=0.1, anchor="center")
+        if desktop is not None:
+            self.canvas.desktop = desktop
+            self.canvas.create_image(0, 0, anchor="nw", image=desktop)
+            prompt = self.canvas.create_text(desktop.width() // 2, 42, fill="white",
+                text="Drag to set the auto-click area  ·  Esc to cancel", font=("Inter", 13, "bold"))
+            left, top, right, bottom = self.canvas.bbox(prompt)
+            box = self.canvas.create_rectangle(left-12, top-8, right+12, bottom+8,
+                                               fill=background, outline=self.selection_outline)
+            self.canvas.tag_lower(box, prompt)
+        else:
+            label = tk.Label(self.selection_window, text="Click and drag to select the area. Release to confirm.",
+                             font=("Segoe UI", 20), fg="white", bg=background)
+            label.place(relx=0.5, rely=0.1, anchor="center")
 
         self.start_x = None
         self.start_y = None
@@ -73,12 +104,20 @@ class AutoClicker:
         self.canvas.bind("<B1-Motion>", self._on_mouse_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_mouse_up)
         self.selection_window.bind("<Escape>", self._cancel_selection)
+        self.selection_window.bind("<Button-3>", self._cancel_selection)
+        self.selection_window.update_idletasks()
         self.selection_window.focus_force()
+        if desktop is not None:
+            self.selection_window.grab_set()
+
+    def _close_selector(self):
+        self.selection_window.destroy()
+        self.selection_window = None
+        self.canvas = None
 
     def _cancel_selection(self, _event=None):
         if self.selection_window:
-            self.selection_window.destroy()
-            self.selection_window = None
+            self._close_selector()
         self.on_status("Area selection cancelled", "info")
 
     def _on_mouse_down(self, event):
@@ -89,7 +128,7 @@ class AutoClicker:
             self.start_y,
             self.start_x,
             self.start_y,
-            outline="#7c3aed",
+            outline=self.selection_outline,
             width=3,
         )
 
@@ -104,6 +143,8 @@ class AutoClicker:
             )
 
     def _on_mouse_up(self, event):
+        if self.start_x is None or self.start_y is None:
+            return
         x1 = min(self.start_x, event.x)
         y1 = min(self.start_y, event.y)
         x2 = max(self.start_x, event.x)
@@ -111,25 +152,23 @@ class AutoClicker:
 
         if x2 - x1 < 10 or y2 - y1 < 10:
             self.on_status("Selection too small!", "warning")
-            self.selection_window.destroy()
-            self.selection_window = None
+            self._close_selector()
             return
 
         self.selection_coords = (x1, y1, x2, y2)
         if self.persist_area:
             config.set("click_area", list(self.selection_coords))
 
-        self.canvas.destroy()
-        self.select_label.destroy()
-        self.selection_window.destroy()
-        self.selection_window = None
+        dock_selection = hasattr(self.canvas, "desktop")
+        self._close_selector()
 
         self.on_status(f"Area selected: {x2 - x1}x{y2 - y1}px", "success")
         print(f"Area selected: {self.selection_coords}")
         print(f"Press {self.hotkey.upper()} to TOGGLE clicking.")
         print("Press ESC to stop clicking.")
 
-        self._setup_status_overlay()
+        if not dock_selection:
+            self._setup_status_overlay()
         self.ensure_runtime()
 
     def _setup_status_overlay(self):
@@ -210,6 +249,8 @@ class AutoClicker:
                 time.sleep(0.1)
 
     def toggle(self):
+        if self.selection_window is not None:
+            return False
         """Toggle clicking on or off."""
         if not self.selection_coords and not self.clicking:
             self.on_status("Select an area first", "warning")

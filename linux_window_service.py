@@ -1,6 +1,9 @@
 """X11 window discovery and activation helpers for Linux TopDock."""
 
 from dataclasses import dataclass
+from functools import lru_cache
+import ctypes
+import ctypes.util
 import re
 import shutil
 import subprocess
@@ -83,6 +86,60 @@ def parse_wmctrl_line(line):
         title=title,
         application=friendly_application(wm_class, title),
     )
+
+
+@lru_cache(maxsize=128)
+def desktop_icon(wm_class, application):
+    """Resolve missing X11 icons through the desktop's installed GTK icon themes."""
+    gtk_name = ctypes.util.find_library("gtk-3")
+    if not gtk_name:
+        return None
+    try:
+        gtk = ctypes.CDLL(gtk_name)
+    except OSError:
+        return None
+    pointer = ctypes.c_void_p
+    gtk.gtk_icon_theme_new.restype = pointer
+    gtk.gtk_icon_theme_set_custom_theme.argtypes = [pointer, ctypes.c_char_p]
+    gtk.gtk_icon_theme_load_icon.argtypes = [pointer, ctypes.c_char_p, ctypes.c_int,
+                                             ctypes.c_int, pointer]
+    gtk.gtk_icon_theme_load_icon.restype = pointer
+    gtk.g_object_unref.argtypes = [pointer]
+    for method in ("width", "height", "rowstride", "n_channels"):
+        getattr(gtk, "gdk_pixbuf_get_" + method).argtypes = [pointer]
+    gtk.gdk_pixbuf_get_pixels.argtypes = [pointer]
+    gtk.gdk_pixbuf_get_pixels.restype = pointer
+    generic = {"Firefox": "web-browser", "Chrome": "web-browser", "Brave": "web-browser",
+               "Terminal": "utilities-terminal", "Files": "system-file-manager",
+               "File Manager": "system-file-manager", "Text Editor": "accessories-text-editor"}
+    names = [wm_class.split(".")[-1], application.lower().replace(" ", "-"), generic.get(application)]
+    theme = gtk.gtk_icon_theme_new()
+    try:
+        for theme_name in ("hicolor", "Humanity", "Adwaita"):
+            gtk.gtk_icon_theme_set_custom_theme(theme, theme_name.encode())
+            for name in dict.fromkeys(names):
+                if not name or "/" in name:
+                    continue
+                pixbuf = gtk.gtk_icon_theme_load_icon(theme, name.encode(), 24, 0, None)
+                if not pixbuf:
+                    continue
+                try:
+                    width = gtk.gdk_pixbuf_get_width(pixbuf)
+                    height = gtk.gdk_pixbuf_get_height(pixbuf)
+                    channels = gtk.gdk_pixbuf_get_n_channels(pixbuf)
+                    stride = gtk.gdk_pixbuf_get_rowstride(pixbuf)
+                    address = gtk.gdk_pixbuf_get_pixels(pixbuf)
+                    rows = [ctypes.string_at(address + row * stride, width * channels)
+                            for row in range(height)]
+                    pixels = b"".join(rows)
+                    if channels == 3:
+                        pixels = b"".join(pixels[i:i+3] + b"\xff" for i in range(0, len(pixels), 3))
+                    return width, height, pixels
+                finally:
+                    gtk.g_object_unref(pixbuf)
+    finally:
+        gtk.g_object_unref(theme)
+    return None
 
 
 class X11WindowService:

@@ -1,9 +1,10 @@
 """Run with xvfb-run to verify the frozen executable creates its X11 window."""
+import sys
 import subprocess
 import time
 from pathlib import Path
 
-binary = Path(__file__).resolve().parents[1] / "dist-linux" / "TopDock-VDI"
+binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / "dist-linux" / "TopDock-VDI"
 process = subprocess.Popen([str(binary)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 try:
     time.sleep(4)
