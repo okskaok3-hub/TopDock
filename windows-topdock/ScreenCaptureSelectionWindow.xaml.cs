@@ -19,7 +19,12 @@ public partial class ScreenCaptureSelectionWindow : Window
     {
         InitializeComponent();
         SourceInitialized += Window_SourceInitialized;
-        Loaded += (_, _) => Activate();
+        Loaded += (_, _) =>
+        {
+            Activate();
+            UpdatePointer(SelectionCanvas.PointFromScreen(new System.Windows.Point(
+                Forms.Cursor.Position.X, Forms.Cursor.Position.Y)));
+        };
     }
 
     public Int32Rect? SelectedArea { get; private set; }
@@ -51,10 +56,17 @@ public partial class ScreenCaptureSelectionWindow : Window
 
     private void Canvas_MouseMove(object sender, System.Windows.Input.MouseEventArgs e)
     {
+        UpdatePointer(e.GetPosition(SelectionCanvas));
         if (_start is null || e.LeftButton != MouseButtonState.Pressed)
             return;
 
         UpdateSelection(e.GetPosition(SelectionCanvas));
+    }
+
+    private void UpdatePointer(System.Windows.Point point)
+    {
+        PointerMarker.Visibility = Visibility.Visible;
+        PointerMarker.Margin = new Thickness(point.X - 36, point.Y - 36, 0, 0);
     }
 
     private void Canvas_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)

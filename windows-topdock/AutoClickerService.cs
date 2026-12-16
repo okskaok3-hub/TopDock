@@ -10,24 +10,24 @@ public sealed class AutoClickerService : IDisposable
 {
     private const uint MouseeventfLeftdown = 0x0002;
     private const uint MouseeventfLeftup = 0x0004;
+    private const uint WmMousemove = 0x0200;
+    private const uint WmLbuttondown = 0x0201;
+    private const uint WmLbuttonup = 0x0202;
+    private const int MkLbutton = 0x0001;
     private readonly object _gate = new();
     private readonly Random _random = new();
     private CancellationTokenSource? _cancellation;
     private Task? _clickLoop;
 
-    public AutoClickerService(AppSettings settings)
-    {
-        if (settings.ClickAreaWidth >= 10 && settings.ClickAreaHeight >= 10)
-        {
-            SelectedArea = new Int32Rect(
-                settings.ClickAreaLeft,
-                settings.ClickAreaTop,
-                settings.ClickAreaWidth,
-                settings.ClickAreaHeight);
-        }
-    }
-
     public bool IsEnabled { get; private set; }
+
+    /// <summary>
+    /// When true, clicks are delivered to the Citrix ICA display window via PostMessage
+    /// (client coordinates) instead of moving the physical cursor with mouse_event, so the
+    /// VDI window does not need to be the foreground window.
+    /// </summary>
+    public bool BackgroundMode { get; set; }
+
     public Int32Rect? SelectedArea { get; private set; }
     public event Action? StateChanged;
 
@@ -108,13 +108,28 @@ public sealed class AutoClickerService : IDisposable
             await Task.Delay(500, cancellationToken);
             while (!cancellationToken.IsCancellationRequested)
             {
-                if (!IsForegroundVdi())
+                if (BackgroundMode)
                 {
-                    await Task.Delay(750, cancellationToken);
-                    continue;
+                    var icaHandle = IcaEngineLocator.FindIcaDisplayHandle();
+                    if (icaHandle == IntPtr.Zero)
+                    {
+                        await Task.Delay(750, cancellationToken);
+                        continue;
+                    }
+
+                    ClickSelectedAreaBackground(icaHandle);
+                }
+                else
+                {
+                    if (!IsForegroundVdi())
+                    {
+                        await Task.Delay(750, cancellationToken);
+                        continue;
+                    }
+
+                    ClickSelectedArea();
                 }
 
-                ClickSelectedArea();
                 var range = LoadDelayRange();
                 var delaySeconds = range.MinimumSeconds >= range.MaximumSeconds
                     ? range.MinimumSeconds
@@ -144,6 +159,32 @@ public sealed class AutoClickerService : IDisposable
         mouse_event(MouseeventfLeftup, 0, 0, 0, UIntPtr.Zero);
         SetCursorPos(previous.X, previous.Y);
     }
+
+    /// <summary>
+    /// Clicks a random point inside <see cref="SelectedArea"/> by posting mouse messages
+    /// directly to the ICA display window, without moving the physical cursor or requiring
+    /// the VDI window to be in the foreground. Coordinates are converted from screen space
+    /// to the target window's client space.
+    /// </summary>
+    private void ClickSelectedAreaBackground(IntPtr targetHwnd)
+    {
+        if (SelectedArea is not { } area || targetHwnd == IntPtr.Zero)
+            return;
+
+        var screenX = _random.Next(area.X, area.X + Math.Max(1, area.Width));
+        var screenY = _random.Next(area.Y, area.Y + Math.Max(1, area.Height));
+
+        var clientPoint = IcaEngineLocator.ScreenToIcaClient(targetHwnd, screenX, screenY);
+        var lParam = MakeLParam(clientPoint.X, clientPoint.Y);
+
+        PostMessage(targetHwnd, WmMousemove, IntPtr.Zero, lParam);
+        PostMessage(targetHwnd, WmLbuttondown, (IntPtr)MkLbutton, lParam);
+        Thread.Sleep(38);
+        PostMessage(targetHwnd, WmLbuttonup, IntPtr.Zero, lParam);
+    }
+
+    private static IntPtr MakeLParam(int x, int y) =>
+        (IntPtr)((y & 0xFFFF) << 16 | (x & 0xFFFF));
 
     private static bool IsForegroundVdi()
     {
@@ -207,4 +248,6 @@ public sealed class AutoClickerService : IDisposable
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 }

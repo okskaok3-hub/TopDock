@@ -20,6 +20,25 @@
             </Border>
         </Canvas>
 
+        <Canvas x:Name="PointerMarker" Width="72" Height="72" Panel.ZIndex="10"
+                HorizontalAlignment="Left" VerticalAlignment="Top"
+                IsHitTestVisible="False" Visibility="Collapsed">
+            <Ellipse Width="44" Height="44" Canvas.Left="14" Canvas.Top="14"
+                     Stroke="#FF05070B" StrokeThickness="9"/>
+            <Ellipse Width="44" Height="44" Canvas.Left="14" Canvas.Top="14"
+                     Stroke="#FFFFD84D" StrokeThickness="5"/>
+            <Ellipse Width="10" Height="10" Canvas.Left="31" Canvas.Top="31"
+                     Fill="#FFFFFFFF" Stroke="#FF05070B" StrokeThickness="2"/>
+            <Line X1="36" Y1="0" X2="36" Y2="11" Stroke="#FF05070B" StrokeThickness="8"/>
+            <Line X1="36" Y1="0" X2="36" Y2="11" Stroke="#FFFFFFFF" StrokeThickness="4"/>
+            <Line X1="36" Y1="61" X2="36" Y2="72" Stroke="#FF05070B" StrokeThickness="8"/>
+            <Line X1="36" Y1="61" X2="36" Y2="72" Stroke="#FFFFFFFF" StrokeThickness="4"/>
+            <Line X1="0" Y1="36" X2="11" Y2="36" Stroke="#FF05070B" StrokeThickness="8"/>
+            <Line X1="0" Y1="36" X2="11" Y2="36" Stroke="#FFFFFFFF" StrokeThickness="4"/>
+            <Line X1="61" Y1="36" X2="72" Y2="36" Stroke="#FF05070B" StrokeThickness="8"/>
+            <Line X1="61" Y1="36" X2="72" Y2="36" Stroke="#FFFFFFFF" StrokeThickness="4"/>
+        </Canvas>
+
         <Border HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,42,0,0"
                 Background="#F21A1D25" BorderBrush="#38FFFFFF" BorderThickness="1"
                 CornerRadius="15" Padding="20,11" IsHitTestVisible="False">
